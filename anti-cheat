@@ -1,0 +1,521 @@
+-- Complete Server-side Anti-Cheat System
+-- A comprehensive server-side exploit detection and prevention module
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local DataStoreService = game:GetService("DataStoreService")
+
+local AC = {}
+
+-- ==================== CONFIG (Configuration Settings) ====================
+local CONFIG = {
+	CheckInterval           = 0.5,     -- Interval (in seconds) between player movement checks
+	MaxVerticalSpeed        = 60,      -- Maximum allowed upward speed (studs/s)
+	Max3DSpeedBase          = 30,      -- Base threshold for 3D (omnidirectional) movement speed
+	MaxHorizontalSpeedMult  = 1.5,     -- Multiplier for horizontal movement speed limits (Base speed x 1.5)
+	
+	MaxTeleportDistance     = 20,      -- Maximum distance allowed within 0.5 seconds (exceeding this triggers a teleport detection)
+	
+	MaxAirborneTime         = 3.5,     -- Maximum allowed time (in seconds) a player can stay airborne
+	StillFloatTolerance     = 0.05,    -- Tolerance range for stationary floating in mid-air
+	MaxTiltAngle            = 30,      -- Maximum allowed tilt angle of the character (in degrees)
+	TiltGraceTime           = 1.0,     -- Grace period (in seconds) before flagging abnormal tilt
+	StrikesToKick           = 5,       -- Number of accumulated strikes (violations) required to kick a player
+	StrikeDecayTime         = 12,      -- Time (in seconds) without violations required to decrease strikes by 1
+
+	DefaultKnockbackGrace   = 1.5,     -- Default grace period (in seconds) exempting knockbacks or explosions from checks
+
+	GroundContactBuffer     = 0.2,     -- Buffer length for the direct downward raycast (ground contact check)
+	FloorRayBuffer          = 0.6,     -- Buffer length for surrounding raycasts (floor check)
+	GroundedDebounceChecks  = 2,       -- Consecutive grounded checks required to confirm full contact
+
+	-- Offset positions for raycasting around the player to locate the floor in 4 directions
+	FloorSampleOffsets      = { Vector2.new(0.8,0), Vector2.new(-0.8,0), Vector2.new(0,0.8), Vector2.new(0,-0.8) },
+	FloorNormalMinUpDot     = 0.3,     -- Minimum up-vector value required to recognize a surface as valid ground (steep slope detection)
+
+	InfiniteJumpCheckEnabled = true,   -- Whether to enable infinite jump (air jump) prevention
+	MaxAllowedAirJumps       = 0,      -- Number of allowed air jumps (0 = air jumps strictly forbidden)
+
+	NoclipCheckEnabled      = true,    -- Whether to enable noclip (wall-passing) prevention
+
+	LockNetworkOwnership    = true,    -- Whether to protect root part network ownership on the server side
+
+	PersistStrikes          = true,    -- Whether to save strikes to DataStore and carry them over across sessions
+	DataStoreName           = "AntiCheat_StrikeStore_v7", -- DataStore name for saving strike data
+
+	-- Movement speed configurations
+	BaseWalkSpeed           = 16,      -- Standard walking speed
+	MaxSprintSpeed          = 25,      -- Maximum allowed speed for sprinting, etc.
+
+	TiltCheckEnabled        = true,    -- Whether to enable character tilt/orientation checks
+	RespawnGraceSeconds     = 2.0,     -- Grace period (in seconds) exempting checks upon respawn
+
+	ServerLagDtThreshold    = 0.15,    -- Delta time threshold (in seconds) to identify server lag
+	ServerLagRelaxMultiplier = 1.5,    -- Multiplier to relax speed limits and checks when server lag occurs
+
+	UngroundedTimeToStrike  = 3.0,     -- Time (in seconds) ungrounded before being flagged for a fly hack
+}
+
+-- Humanoid states that exempt the player from tilt checks (e.g., ragdoll, swimming)
+local IGNORE_TILT_STATES = {
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.Physics] = true,
+	[Enum.HumanoidStateType.Swimming] = true,
+	[Enum.HumanoidStateType.Climbing] = true,
+	[Enum.HumanoidStateType.Dead] = true,
+}
+
+-- Humanoid states that exempt the player from vertical speed checks
+local IGNORE_VERTICAL_STATES = {
+	[Enum.HumanoidStateType.Swimming] = true,
+	[Enum.HumanoidStateType.Climbing] = true,
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.Physics] = true,
+	[Enum.HumanoidStateType.Dead] = true,
+}
+
+-- String keys used for attributes
+local KNOCKBACK_GRACE_ATTR = "AC_KnockbackGraceUntil" -- Expiration timestamp for knockback grace
+local SERVER_SPEED_ATTR    = "AC_ServerGrantedWalkSpeed" -- Walk speed authorized by the server
+
+-- Data tables managed internally by the system
+local playerData = {}       -- Movement logs and strike info for each player
+local pendingKicks = {}     -- List of players queued for a kick
+local serverAvgDt = 1 / 60  -- Average server frame time (used for lag measurement)
+
+-- DataStore initialization
+local strikeStore = nil
+if CONFIG.PersistStrikes then
+	pcall(function()
+		strikeStore = DataStoreService:GetDataStore(CONFIG.DataStoreName)
+	end)
+end
+
+-- ==================== SAFE HELPERS (Utility Functions) ====================
+
+-- Safely assigns network ownership of a part to a player
+local function safeSetNetworkOwner(part, player)
+	if not part or not part:IsA("BasePart") or part.Anchored then return false end
+	local ok = pcall(function() part:SetNetworkOwner(player) end)
+	return ok
+end
+
+-- ==================== PUBLIC API (Functions Called Externally) ====================
+
+-- Safely teleports a player (bypassing anti-cheat false positives while updating position)
+function AC.Teleport(character, targetCFrame, graceTime)
+	if not character then return end
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	local duration = graceTime or 2.0
+
+	character:SetAttribute(KNOCKBACK_GRACE_ATTR, os.clock() + duration)
+
+	if rootPart then
+		rootPart.CFrame = targetCFrame
+	end
+
+	local player = Players:GetPlayerFromCharacter(character)
+	if player and playerData[player] and rootPart then
+		playerData[player].lastCheckPos = rootPart.Position
+		playerData[player].lastY = rootPart.Position.Y
+	end
+end
+
+-- Grants legitimate knockback (velocity) to a character and exempts checks for a set duration
+function AC.GrantKnockback(character, velocity, graceTime)
+	if not character then return end
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	local duration = graceTime or CONFIG.DefaultKnockbackGrace
+
+	character:SetAttribute(KNOCKBACK_GRACE_ATTR, os.clock() + duration)
+
+	if rootPart and velocity then
+		rootPart.AssemblyLinearVelocity = velocity
+	end
+end
+
+-- Grants an anti-cheat check exemption period to a specified character
+function AC.GrantGracePeriod(character, duration)
+	if character then
+		character:SetAttribute(KNOCKBACK_GRACE_ATTR, os.clock() + (duration or CONFIG.DefaultKnockbackGrace))
+	end
+end
+
+-- Authorizes and sets a player's movement speed from the server side
+function AC.GrantWalkSpeed(character, value)
+	if character then character:SetAttribute(SERVER_SPEED_ATTR, value) end
+end
+
+-- ==================== STATE & PERSISTENCE (Data Storage & Player Management) ====================
+
+-- Asynchronously loads past strike counts from DataStore
+local function loadPersistedStrikesAsync(player, data)
+	if not strikeStore then return end
+	task.spawn(function()
+		local ok, value = pcall(function() return strikeStore:GetAsync("strikes_" .. player.UserId) end)
+		if ok and type(value) == "number" and playerData[player] == data then
+			data.strikes = value
+		end
+	end)
+end
+
+-- Immediately saves strike counts to DataStore
+local function persistStrikesNow(player, strikes)
+	if not strikeStore or strikes <= 0 then return end
+	task.spawn(function()
+		pcall(function() strikeStore:SetAsync("strikes_" .. player.UserId, strikes) end)
+	end)
+end
+
+-- Initialization and reset routine executed when a character is generated (spawns)
+local function setupCharacter(player, character)
+	local data = playerData[player]
+	if not data then return end
+
+	data.lastCheckPos = nil
+	data.lastY = nil
+	data.lastYDelta = 0
+	data.airJumps = 0
+	data.airborneTime = 0
+	data.groundedStreak = 0
+	data.tiltTime = 0
+	data.lastFloorInstance = nil
+	data.lastFloorPos = nil
+	data.rayParams = nil
+	data.rayParamsChar = nil
+	data.respawnGraceUntil = os.clock() + CONFIG.RespawnGraceSeconds
+
+	if CONFIG.LockNetworkOwnership then
+		local rootPart = character:WaitForChild("HumanoidRootPart", 5)
+		if rootPart then safeSetNetworkOwner(rootPart, player) end
+	end
+end
+
+-- Initialization routine executed when a player joins the server
+local function initPlayer(player)
+	local data = {
+		lastY = nil,
+		lastYDelta = 0,
+		airJumps = 0,
+		lastCheck = os.clock(),
+		lastCheckPos = nil,
+		airborneTime = 0,
+		groundedStreak = 0,
+		tiltTime = 0,
+		lastFloorInstance = nil,
+		lastFloorPos = nil,
+		strikes = 0,
+		lastStrikeDecay = os.clock(),
+		respawnGraceUntil = 0,
+		rayParams = nil,
+		rayParamsChar = nil,
+	}
+	
+	playerData[player] = data
+	loadPersistedStrikesAsync(player, data)
+
+	player.CharacterAdded:Connect(function(character)
+		setupCharacter(player, character)
+	end)
+
+	if player.Character then
+		setupCharacter(player, player.Character)
+	end
+end
+
+-- Safely retrieves raycast parameters (such as excluding the character's own body from detection)
+local function getRayParamsSafe(data, character)
+	if data.rayParamsChar ~= character or not data.rayParams then
+		local p = RaycastParams.new()
+		p.FilterType = Enum.RaycastFilterType.Exclude
+		p.FilterDescendantsInstances = { character }
+		p.IgnoreWater = false
+		data.rayParams = p
+		data.rayParamsChar = character
+	end
+	return data.rayParams
+end
+
+-- Adds strikes when a violation is detected, and queues a kick if the threshold is met
+local function addStrike(data, player, reason, amount)
+	local addAmount = amount or 1
+	data.strikes += addAmount
+	warn(("[AntiCheat] %s: %s (Strikes: %d/%d)"):format(player.Name, reason, data.strikes, CONFIG.StrikesToKick))
+
+	if data.strikes >= CONFIG.StrikesToKick and not pendingKicks[player] then
+		pendingKicks[player] = data.strikes
+	end
+end
+
+-- Disconnects all players queued in the kick list from the server in bulk
+local function processPendingKicks()
+	for player, finalStrikes in pairs(pendingKicks) do
+		persistStrikesNow(player, finalStrikes)
+		pcall(function() player:Kick("You were kicked for suspected exploit use.") end)
+		playerData[player] = nil
+	end
+	table.clear(pendingKicks)
+end
+
+-- ==================== FLOOR CHECK (Ground & Footprint Verification) ====================
+
+-- Uses multiple raycasts to precisely determine if a ground surface exists beneath the player
+local function sampleFloor(data, character, rootPart, hipHeight)
+	local rp = getRayParamsSafe(data, character)
+	local origin = rootPart.Position
+
+	-- 1. Direct downward raycast check
+	local tightLen = hipHeight + CONFIG.GroundContactBuffer
+	local centerHit = workspace:Raycast(origin, Vector3.new(0, -tightLen, 0), rp)
+
+	if centerHit and centerHit.Normal.Y >= CONFIG.FloorNormalMinUpDot then
+		return true, true, centerHit.Instance
+	end
+
+	-- 2. Sample 4 points around the feet (prevents false positives on ledges or complex terrain)
+	local floorLikeSamples = 0
+	local nearLen = hipHeight + CONFIG.FloorRayBuffer
+	local lastHitInst = nil
+
+	for _, offset in ipairs(CONFIG.FloorSampleOffsets) do
+		local sampleOrigin = origin + Vector3.new(offset.X, 0, offset.Y)
+		local hit = workspace:Raycast(sampleOrigin, Vector3.new(0, -nearLen, 0), rp)
+		if hit and hit.Normal.Y >= CONFIG.FloorNormalMinUpDot then
+			floorLikeSamples += 1
+			lastHitInst = hit.Instance
+		end
+	end
+
+	local isGroundedBySamples = (floorLikeSamples >= 2)
+	return isGroundedBySamples, isGroundedBySamples, lastHitInst
+end
+
+-- ==================== CORE LOGIC (Core Verification Logic) ====================
+
+-- Main function that comprehensively verifies each player's movement (speed, position, posture) per interval
+local function checkCharacterSnapshot(player, data)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not rootPart or humanoid.Health <= 0 then return end
+
+	local now = os.clock()
+
+	-- Skip checks if the root part is anchored
+	if rootPart.Anchored then
+		data.lastY = rootPart.Position.Y
+		data.lastCheckPos = rootPart.Position
+		data.airborneTime = 0
+		data.airJumps = 0
+		data.tiltTime = 0
+		return
+	end
+
+	local state = humanoid:GetState()
+	local dt = math.max(now - data.lastCheck, 0.01)
+
+	-- Skip checks during the grace period immediately following a respawn
+	if now < data.respawnGraceUntil then
+		data.lastY = rootPart.Position.Y
+		data.lastCheck = now
+		data.lastCheckPos = rootPart.Position
+		return
+	end
+
+	local knockbackGraceUntil = character:GetAttribute(KNOCKBACK_GRACE_ATTR) or 0
+	local isUnderKnockback = (now < knockbackGraceUntil)
+
+	-- Naturally decay strikes if no violations occur over a specified period
+	if now - data.lastStrikeDecay > CONFIG.StrikeDecayTime and data.strikes > 0 then
+		data.strikes = math.max(0, data.strikes - 1)
+		data.lastStrikeDecay = now
+	end
+
+	-- Automatically relax verification strictness when server lag is detected
+	local relax = (serverAvgDt > CONFIG.ServerLagDtThreshold) and CONFIG.ServerLagRelaxMultiplier or 1.0
+
+	-- Correctly retrieve HipHeight for R6 and R15 avatars respectively
+	local rawHip = humanoid.HipHeight
+	local hipHeight = (humanoid.RigType == Enum.HumanoidRigType.R15 and rawHip > 0) and rawHip or 3.0
+
+	local grounded, plausibleFloor, floorInstance = sampleFloor(data, character, rootPart, hipHeight)
+	local stateExempt = IGNORE_VERTICAL_STATES[state]
+
+	-- Speed calculation when riding moving floors (elevators or moving platforms)
+	local platformSpeedCalculated = 0
+	local isElevator = false
+
+	if floorInstance and floorInstance:IsA("BasePart") then
+		local lowerName = string.lower(floorInstance.Name)
+		if string.find(lowerName, "elevator") or string.find(lowerName, "platform") or floorInstance:GetAttribute("IsElevator") then
+			isElevator = true
+		end
+
+		local physVel = floorInstance.AssemblyLinearVelocity.Magnitude
+		local cframeVel = 0
+		if data.lastFloorInstance == floorInstance and data.lastFloorPos then
+			cframeVel = (floorInstance.Position - data.lastFloorPos).Magnitude / dt
+		end
+
+		platformSpeedCalculated = math.max(physVel, cframeVel)
+		data.lastFloorInstance = floorInstance
+		data.lastFloorPos = floorInstance.Position
+	else
+		data.lastFloorInstance = nil
+		data.lastFloorPos = nil
+	end
+
+	if grounded and plausibleFloor then
+		data.groundedStreak += 1
+	else
+		data.groundedStreak = 0
+	end
+
+	-- ----- Infinite Jump (Air Jump) Detection -----
+	if CONFIG.InfiniteJumpCheckEnabled and not stateExempt and not isUnderKnockback then
+		if grounded then
+			data.airJumps = 0
+		else
+			if state == Enum.HumanoidStateType.Jumping then
+				data.airJumps += 1
+				if data.airJumps > CONFIG.MaxAllowedAirJumps then
+					addStrike(data, player, ("infinite jump detected (air jumps: %d)"):format(data.airJumps))
+				end
+			end
+
+			-- Detects sudden upward velocity recovery while falling
+			local currentYDelta = data.lastY and (rootPart.Position.Y - data.lastY) or 0
+			if data.lastYDelta and data.lastYDelta < -3.0 and currentYDelta > 3.0 then
+				addStrike(data, player, "re-gained upward Y velocity mid-air")
+			end
+			data.lastYDelta = currentYDelta
+		end
+	else
+		data.lastYDelta = 0
+		data.airJumps = 0
+	end
+
+	-- ----- Teleport & Speed Hack Detection -----
+	if data.lastCheckPos then
+		local moveDelta = rootPart.Position - data.lastCheckPos
+		local dist = moveDelta.Magnitude
+		local speed3D = dist / dt
+		local speedXZ = Vector3.new(moveDelta.X, 0, moveDelta.Z).Magnitude / dt
+		local speedY = math.abs(moveDelta.Y) / dt
+		local isRising = (moveDelta.Y > 0)
+
+		local baseAllowedSpeed = math.max(CONFIG.BaseWalkSpeed, CONFIG.MaxSprintSpeed)
+		local allowedSpeed = character:GetAttribute(SERVER_SPEED_ATTR) or baseAllowedSpeed
+
+		local maxAllowedHoriz = (allowedSpeed * CONFIG.MaxHorizontalSpeedMult + platformSpeedCalculated) * relax
+		local maxAllowed3D    = (CONFIG.Max3DSpeedBase + allowedSpeed + platformSpeedCalculated) * relax
+		local maxVert         = (CONFIG.MaxVerticalSpeed + platformSpeedCalculated) * relax
+
+		local maxPlausibleDist = math.max(CONFIG.MaxTeleportDistance, (allowedSpeed * 1.8 * dt) + platformSpeedCalculated * dt + 12) * relax
+
+		if not isUnderKnockback and not isElevator then
+			
+			-- ①【Teleport Hack Detection】
+			if dist > maxPlausibleDist then
+				addStrike(data, player, ("illegal teleport detected: %.1f studs"):format(dist), CONFIG.StrikesToKick)
+			
+			-- ②【Movement Speed Violation (Speed Hack) Detection】
+			elseif speedXZ > maxAllowedHoriz or speed3D > maxAllowed3D or (isRising and speedY > maxVert) then
+				addStrike(data, player, ("speed violation (3D: %.1f/s, XZ: %.1f/s)"):format(speed3D, speedXZ))
+			end
+		end
+
+		-- ----- Noclip (Wall-passing) Detection -----
+		if CONFIG.NoclipCheckEnabled and dist > 2.0 then
+			local rp = getRayParamsSafe(data, character)
+			local hit = workspace:Raycast(data.lastCheckPos, moveDelta, rp)
+			if hit and hit.Instance and hit.Instance.CanCollide and hit.Instance.Transparency < 1 then
+				local hitName = string.lower(hit.Instance.Name)
+				local isElevatorPart = string.find(hitName, "elevator") or string.find(hitName, "door") or string.find(hitName, "platform")
+				
+				if not hit.Instance:IsDescendantOf(character) and not isElevatorPart then
+					addStrike(data, player, "noclip through " .. hit.Instance.Name)
+				end
+			end
+		end
+	end
+
+	-- ----- Airborne (Fly Hack) Duration Detection -----
+	if isUnderKnockback or isElevator then
+		data.airborneTime = 0
+	elseif grounded and data.groundedStreak >= CONFIG.GroundedDebounceChecks then
+		data.airborneTime = math.max(0, data.airborneTime - dt * 2)
+	elseif not stateExempt and not grounded then
+		data.airborneTime += dt
+	end
+
+	if data.airborneTime > CONFIG.UngroundedTimeToStrike * relax then
+		addStrike(data, player, ("sustained airborne/fly %.1fs"):format(data.airborneTime))
+		data.airborneTime = 0
+	end
+
+	-- ----- Abnormal Tilt (Posture Tampering) Detection -----
+	if CONFIG.TiltCheckEnabled and not IGNORE_TILT_STATES[state] then
+		local up = rootPart.CFrame.UpVector
+		local angle = math.deg(math.acos(math.clamp(up:Dot(Vector3.new(0, 1, 0)), -1, 1)))
+		if angle > CONFIG.MaxTiltAngle * relax then
+			data.tiltTime += dt
+			if data.tiltTime > CONFIG.TiltGraceTime then
+				addStrike(data, player, ("abnormal tilt %.1f deg"):format(angle))
+				data.tiltTime = 0
+			end
+		else
+			data.tiltTime = math.max(0, data.tiltTime - dt * 2)
+		end
+	end
+
+	-- Update numerical values for logging
+	data.lastY = rootPart.Position.Y
+	data.lastCheckPos = rootPart.Position
+	data.lastCheck = now
+end
+
+-- ==================== HEARTBEAT (Server Frame Rate Measurement) ====================
+RunService.Heartbeat:Connect(function(dt)
+	-- Updates the server's average frame time using an exponential moving average (lag measurement)
+	serverAvgDt = serverAvgDt * 0.9 + dt * 0.1
+end)
+
+-- ==================== INIT & LOOP (Startup & Loop Processing) ====================
+function AC.Start()
+	-- Event binding when a player joins
+	Players.PlayerAdded:Connect(function(player)
+		initPlayer(player)
+	end)
+
+	-- Data saving processing when a player leaves
+	Players.PlayerRemoving:Connect(function(player)
+		local data = playerData[player]
+		if data and data.strikes > 0 then
+			persistStrikesNow(player, data.strikes)
+		end
+		playerData[player] = nil
+		pendingKicks[player] = nil
+	end)
+
+	-- Initialization for players already present in the server
+	for _, p in ipairs(Players:GetPlayers()) do 
+		initPlayer(p) 
+	end
+
+	-- Main loop to bulk-check all players' movements at the specified interval (0.5 seconds)
+	local acc = 0
+	RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc >= CONFIG.CheckInterval then
+			acc = 0
+			for player, data in pairs(playerData) do
+				pcall(checkCharacterSnapshot, player, data)
+			end
+			processPendingKicks()
+		end
+	end)
+end
+
+return AC
