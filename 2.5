@@ -1,0 +1,886 @@
+-- Complete Server-side Anti-Cheat System (R6 Dedicated - Production Ready)
+-- This script provides server-side movement and action validation, along with strike persistence
+-- to prevent common Roblox exploits (Speedhack, Teleport, Noclip, Fly, Infinite Jump, NoFall, etc.).
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local DataStoreService = game:GetService("DataStoreService")
+
+local AC = {}
+
+-- ==================== CONFIGURATION PARAMETERS ====================
+local CONFIG = {
+	CheckInterval           = 0.15, -- Verification loop interval (seconds)
+	MaxDtCap                = 0.30, -- Maximum cap for DeltaTime
+	
+	MaxVerticalSpeed        = 65,   -- Maximum allowed vertical speed
+	Max3DSpeedBase          = 30,   -- Base value for maximum allowed 3D movement speed
+	MaxHorizontalSpeedMult  = 1.5,  -- Multiplier for allowed horizontal speed
+	MaxTeleportDistance     = 20,   -- Distance threshold to classify as teleportation
+	
+	MaxAirborneTime         = 3.5,  -- Maximum allowed airborne duration
+	MaxTiltAngle            = 30,   -- Maximum allowed body tilt (degrees)
+	TiltGraceTime           = 1.0,  -- Grace duration before flagging abnormal tilt
+	StrikesToKick           = 5,    -- Accumulated strike threshold to trigger kick
+	StrikeDecayTime         = 12,   -- Time (seconds) required for 1 strike to decay
+	DefaultKnockbackGrace   = 1.5,  -- Default grace duration for knockback events
+	MaxContinuousGrace      = 3.0,  -- Maximum continuously allowed grace duration
+	GroundContactBuffer     = 0.2,  -- Buffer distance for ground contact detection
+	FloorRayBuffer          = 0.6,  -- Buffer distance for floor raycasts
+	GroundedDebounceChecks  = 2,    -- Number of checks required to confirm grounded state
+	FloorSampleOffsets      = { Vector2.new(0.8,0), Vector2.new(-0.8,0), Vector2.new(0,0.8), Vector2.new(0,-0.8) }, -- Offsets for multi-point raycasting
+	FloorNormalMinUpDot     = 0.3,  -- Minimum dot product threshold for surface to count as floor
+	InfiniteJumpCheckEnabled = true, -- Enable infinite jump detection
+	MaxAllowedAirJumps       = 0,    -- Number of allowed mid-air jumps
+	NoclipCheckEnabled      = true, -- Enable wall-pass (Noclip) detection
+	LockNetworkOwnership    = true, -- Force network ownership assignment
+	PersistStrikes          = true, -- Enable saving strikes to DataStore
+	DataStoreName           = "AntiCheat_StrikeStore_R6_v5",
+	BaseWalkSpeed           = 16,   -- Base walking speed
+	MaxSprintSpeed          = 25,   -- Maximum sprinting speed
+	TiltCheckEnabled        = true, -- Enable body tilt detection
+	RespawnGraceSeconds     = 2.0,  -- Grace period immediately following respawn (seconds)
+	ServerLagDtThreshold    = 0.15, -- Dt threshold to classify server lag
+	ServerLagRelaxMultiplier = 1.5, -- Threshold relaxation multiplier during server lag
+	UngroundedTimeToStrike  = 3.0,  -- Duration of floating before issuing a strike
+	DefaultPunchCooldown    = 0.8,  -- Default cooldown for punch attacks
+	MaxPunchRange           = 6.0,  -- Maximum allowed reach for punch attacks
+	MaxInteractDistance     = 15,   -- Maximum interaction distance for item pickups, etc.
+	MinItemPickupInterval   = 0.15, -- Minimum interval between item pickups
+	FallDamageEnabled       = true, -- Enable server-side fall damage processing
+	MinFallDistance         = 18,   -- Minimum height difference to trigger fall damage
+	FallDamageMultiplier    = 4.5,  -- Damage multiplier per unit of excess fall distance
+	MaxSafeFallVelocity     = -65,  -- Maximum fall velocity considered safe
+	NoFallSpoofCheckEnabled = true, -- Enable detection for fall damage spoofing (NoFall)
+}
+
+-- Humanoid states ignored during body tilt checks
+local IGNORE_TILT_STATES = {
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.Swimming] = true,
+	[Enum.HumanoidStateType.Climbing] = true,
+	[Enum.HumanoidStateType.Dead] = true,
+}
+
+-- Humanoid states ignored during vertical velocity and flight checks
+local IGNORE_VERTICAL_STATES = {
+	[Enum.HumanoidStateType.Swimming] = true,
+	[Enum.HumanoidStateType.Climbing] = true,
+	[Enum.HumanoidStateType.Ragdoll] = true,
+	[Enum.HumanoidStateType.Dead] = true,
+}
+
+-- Custom Attributes used to grant temporary grace periods for legitimate game mechanics (dash, knockback, etc.)
+local KNOCKBACK_GRACE_ATTR = "AC_KnockbackGraceUntil"
+local DASH_GRACE_ATTR      = "AC_DashGraceUntil"
+local ELEVATOR_GRACE_ATTR  = "AC_ElevatorGraceUntil"
+local GRACE_START_ATTR     = "AC_GraceStartTime"
+local SERVER_SPEED_ATTR    = "AC_ServerGrantedWalkSpeed" 
+local CARRIED_ATTR         = "AC_IsCarried"
+local DOWNED_ATTR          = "AC_IsDowned"
+
+local playerData = {}       
+local serverAvgDt = 1 / 60  
+local isShuttingDown = false -- Flag to prevent duplicate async saves during server shutdown
+
+-- Character cache to eliminate overhead from instantiating RaycastParams on every check
+local cachedCharacterInstances = {}
+
+local strikeStore = nil
+if CONFIG.PersistStrikes then
+	pcall(function()
+		strikeStore = DataStoreService:GetDataStore(CONFIG.DataStoreName)
+	end)
+end
+
+-- Refresh cached character instances to exclude them from raycast filters
+local function updateCharacterCache()
+	table.clear(cachedCharacterInstances)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character and plr.Character.Parent then
+			table.insert(cachedCharacterInstances, plr.Character)
+		end
+	end
+end
+
+-- ==================== SAFE HELPER FUNCTIONS ====================
+
+-- Safely retrieves the primary moving part (HumanoidRootPart / Torso / PrimaryPart)
+local function getPrimaryRoot(character)
+	if not character then return nil end
+	return character:FindFirstChild("HumanoidRootPart") 
+		or character:FindFirstChild("Torso") 
+		or character.PrimaryPart
+end
+
+-- Sets network ownership to server/player to prevent client-side physics manipulation
+local function safeSetNetworkOwner(part, player)
+	if not part or not part:IsA("BasePart") or part.Anchored then return false end
+	local ok = pcall(function() part:SetNetworkOwner(player) end)
+	return ok
+end
+
+-- Forcefully resets character position (rubberband) and briefly anchors it to prevent client CFrame overrides
+local function rubberband(character, targetPosition)
+	if not character or not targetPosition then return end
+	local root = getPrimaryRoot(character)
+	if root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.new(targetPosition)
+		
+		-- Briefly anchor part to block client physics overwrite
+		root.Anchored = true
+		task.delay(0.05, function()
+			if root and root.Parent then
+				root.Anchored = false
+			end
+		end)
+	end
+end
+
+-- Checks if the character is carried by another player, downed, or welded to another assembly
+local function isCarriedOrDowned(character)
+	if not character then return false end
+	if character:GetAttribute(CARRIED_ATTR) == true or character:GetAttribute(DOWNED_ATTR) == true then
+		return true
+	end
+	
+	-- Check if welded to external parts (e.g., carrying mechanic)
+	local rootPart = getPrimaryRoot(character)
+	if rootPart then
+		for _, child in ipairs(rootPart:GetChildren()) do
+			if child:IsA("WeldConstraint") or child:IsA("Weld") then
+				if child.Part0 and child.Part1 and (child.Part0 ~= rootPart or child.Part1 ~= rootPart) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Synchronously saves player strikes to DataStore during server shutdown
+local function savePlayerStrikesSync(player, data)
+	if not strikeStore or not data or data.strikes <= 0 or data.isSaved then return end
+	data.isSaved = true
+	pcall(function()
+		strikeStore:UpdateAsync("strikes_" .. player.UserId, function(oldValue)
+			return math.max(oldValue or 0, data.strikes)
+		end)
+	end)
+end
+
+-- Asynchronously saves player strikes to DataStore during normal gameplay
+local function saveStrikesSafely(data, userId, strikes)
+	if not strikeStore or strikes <= 0 or data.isSaving or data.isSaved then return end
+	data.isSaving = true
+	task.spawn(function()
+		pcall(function()
+			strikeStore:UpdateAsync("strikes_" .. userId, function(oldValue)
+				return math.max(oldValue or 0, strikes)
+			end)
+		end)
+		data.isSaving = false
+	end)
+end
+
+-- Issues strikes to a player and kicks them if the strike limit is reached
+local function addStrike(data, player, reason, amount)
+	local addAmount = amount or 1
+	data.strikes += addAmount
+	warn(("[AntiCheat] %s: %s (Strikes: %d/%d)"):format(player.Name, reason, data.strikes, CONFIG.StrikesToKick))
+	if data.strikes >= CONFIG.StrikesToKick and not data.isKicked then
+		data.isKicked = true
+		saveStrikesSafely(data, player.UserId, data.strikes)
+		pcall(function() 
+			player:Kick("Kicked for suspected exploit activity.") 
+		end)
+		playerData[player] = nil
+	end
+end
+
+-- Generates safe RaycastParams excluding all player character instances
+local function getRayParamsSafe(data, character)
+	local p = RaycastParams.new()
+	p.FilterType = Enum.RaycastFilterType.Exclude
+	p.FilterDescendantsInstances = cachedCharacterInstances
+	p.IgnoreWater = false
+	return p
+end
+
+-- Validates whether client-reported state exceptions (e.g., Climbing, Swimming) are contextually valid
+local function isStateExemptValid(character, rootPart, state, data)
+	if not IGNORE_VERTICAL_STATES[state] then
+		return false
+	end
+	
+	-- Verify if a climbable object (TrussPart, Tag "Climbable", or attribute "IsLadder") is in close proximity
+	if state == Enum.HumanoidStateType.Climbing then
+		local overlapParams = OverlapParams.new()
+		overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+		overlapParams.FilterDescendantsInstances = cachedCharacterInstances
+		
+		local parts = workspace:GetPartBoundsInBox(rootPart.CFrame, Vector3.new(3.0, 4.5, 3.0), overlapParams)
+		local validClimbable = false
+		for _, p in ipairs(parts) do
+			if p:IsA("TrussPart") 
+			   or CollectionService:HasTag(p, "Climbable") 
+			   or p:GetAttribute("IsLadder") == true then
+				validClimbable = true
+				break
+			end
+		end
+		if not validClimbable then
+			return false 
+		end
+	end
+	
+	-- Verify if character is actively touching or submerged in water Terrain
+	if state == Enum.HumanoidStateType.Swimming then
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.FloorMaterial == Enum.Material.Water then
+			return true
+		end
+		
+		local rp = RaycastParams.new()
+		rp.FilterType = Enum.RaycastFilterType.Include
+		rp.FilterDescendantsInstances = { workspace.Terrain }
+		rp.IgnoreWater = false
+		
+		local hit = workspace:Raycast(rootPart.Position + Vector3.new(0, 2, 0), Vector3.new(0, -4, 0), rp)
+		if hit and hit.Material == Enum.Material.Water then
+			return true
+		end
+		return false
+	end
+	
+	return true
+end
+
+-- Checks if a grace period for knockback or external forces is currently active
+local function isGraceActive(character, now)
+	local graceUntil = character:GetAttribute(KNOCKBACK_GRACE_ATTR) or 0
+	if now < graceUntil then
+		local graceStart = character:GetAttribute(GRACE_START_ATTR) or now
+		if (now - graceStart) > CONFIG.MaxContinuousGrace then
+			character:SetAttribute(KNOCKBACK_GRACE_ATTR, 0)
+			character:SetAttribute(GRACE_START_ATTR, nil)
+			return false
+		end
+		return true
+	else
+		character:SetAttribute(GRACE_START_ATTR, nil)
+		return false
+	end
+end
+
+-- Checks if a grace period for dash mechanics is currently active
+local function isDashActive(character, now)
+	local dashUntil = character:GetAttribute(DASH_GRACE_ATTR) or 0
+	return now < dashUntil
+end
+
+-- Checks if a grace period for elevators or moving platforms is currently active
+local function isElevatorGraceActive(character, now)
+	local eleUntil = character:GetAttribute(ELEVATOR_GRACE_ATTR) or 0
+	return now < eleUntil
+end
+
+-- ==================== PUBLIC API (EXPOSED FOR EXTERNAL SCRIPTS) ====================
+
+-- Safely teleports a character without triggering false-positive anti-cheat flags
+function AC.Teleport(character, targetCFrame, graceTime)
+	if not character then return end
+	local rootPart = getPrimaryRoot(character)
+	local duration = graceTime or 2.0
+	local now = os.clock()
+	character:SetAttribute(KNOCKBACK_GRACE_ATTR, now + duration)
+	character:SetAttribute(GRACE_START_ATTR, now)
+	if rootPart then rootPart.CFrame = targetCFrame end
+	local player = Players:GetPlayerFromCharacter(character)
+	if player and playerData[player] and rootPart then
+		playerData[player].lastCheckPos = rootPart.Position
+		playerData[player].lastGroundedPos = rootPart.Position
+		playerData[player].lastY = rootPart.Position.Y
+		playerData[player].peakY = rootPart.Position.Y
+		playerData[player].maxFallSpeed = 0
+		playerData[player].lastYVel = 0
+		playerData[player].wasAirborne = false
+	end
+end
+
+-- Applies dash velocity safely while granting appropriate grace periods
+function AC.Dash(character, directionVector, speedForce, duration)
+	if not character then return end
+	local rootPart = getPrimaryRoot(character)
+	if not rootPart then return end
+	local dashDuration = duration or 0.35
+	local now = os.clock()
+	
+	character:SetAttribute(DASH_GRACE_ATTR, now + dashDuration + 0.2)
+	character:SetAttribute(KNOCKBACK_GRACE_ATTR, now + dashDuration + 0.2)
+	character:SetAttribute(GRACE_START_ATTR, now)
+	rootPart.AssemblyLinearVelocity = directionVector.Unit * speedForce
+	local player = Players:GetPlayerFromCharacter(character)
+	if player and playerData[player] then
+		playerData[player].lastCheckPos = rootPart.Position
+		playerData[player].lastGroundedPos = rootPart.Position
+	end
+end
+
+-- Safely applies knockback impulse and sets grace periods to avoid false flags
+function AC.GrantKnockback(character, velocity, graceTime)
+	if not character then return end
+	local rootPart = getPrimaryRoot(character)
+	local duration = graceTime or CONFIG.DefaultKnockbackGrace
+	local now = os.clock()
+	character:SetAttribute(KNOCKBACK_GRACE_ATTR, now + duration)
+	character:SetAttribute(GRACE_START_ATTR, now)
+	if rootPart and velocity then rootPart.AssemblyLinearVelocity = velocity end
+end
+
+-- Grants a temporary custom grace period for custom movement mechanics
+function AC.GrantGracePeriod(character, duration)
+	if character then
+		local now = os.clock()
+		character:SetAttribute(KNOCKBACK_GRACE_ATTR, now + (duration or CONFIG.DefaultKnockbackGrace))
+		character:SetAttribute(GRACE_START_ATTR, now)
+	end
+end
+
+-- Authorizes a custom server-approved walkspeed override
+function AC.GrantWalkSpeed(character, value)
+	if character then character:SetAttribute(SERVER_SPEED_ATTR, value) end
+end
+
+-- Toggles the carried state attribute
+function AC.SetCarried(character, isCarried)
+	if character then character:SetAttribute(CARRIED_ATTR, isCarried) end
+end
+
+-- Toggles the downed state attribute
+function AC.SetDowned(character, isDowned)
+	if character then character:SetAttribute(DOWNED_ATTR, isDowned) end
+end
+
+-- ==================== ACTION VALIDATION API ====================
+
+-- Validates melee/punch attacks (checks for reach hacks, cooldown bypasses, and movement exploits during attacks)
+function AC.ValidatePunch(player, targetCharacter, customCooldown, maxRange)
+	local data = playerData[player]
+	if not data or data.isKicked then return false end
+	local char = player.Character
+	local root = getPrimaryRoot(char)
+	if not root then return false end
+	local now = os.clock()
+	if data.lastCheckPos and data.lastCheck then
+		local rawDt = math.max(now - data.lastCheck, 0.001)
+		local moveDist = (root.Position - data.lastCheckPos).Magnitude
+		local maxAllowedDist = (CONFIG.MaxSprintSpeed * CONFIG.MaxHorizontalSpeedMult * rawDt) + 4.0
+		
+		if moveDist > maxAllowedDist and not isDashActive(char, now) and not isGraceActive(char, now) then
+			addStrike(data, player, ("teleport/speed anomaly during punch (dist: %.1f studs)"):format(moveDist))
+			rubberband(char, data.lastGroundedPos or data.lastCheckPos)
+			return false
+		end
+	end
+	local cooldown = customCooldown or CONFIG.DefaultPunchCooldown
+	data.cooldowns = data.cooldowns or {}
+	local lastPunch = data.cooldowns["Punch"] or 0
+	if (now - lastPunch) < (cooldown - 0.05) then
+		addStrike(data, player, "punch cooldown bypass detected")
+		return false
+	end
+	if targetCharacter then
+		local targetRoot = getPrimaryRoot(targetCharacter)
+		if targetRoot then
+			local range = maxRange or CONFIG.MaxPunchRange
+			local distance = (root.Position - targetRoot.Position).Magnitude
+			if distance > range then
+				addStrike(data, player, ("punch reach hack detected (distance: %.1f studs)"):format(distance))
+				return false
+			end
+		end
+	end
+	data.cooldowns["Punch"] = now
+	data.lastCheckPos = root.Position
+	data.lastCheck = now
+	return true
+end
+
+-- Validates item interactions (prevents auto-collect scripts and reach exploits)
+function AC.ValidateItemPickup(player, itemPart)
+	local data = playerData[player]
+	if not data or data.isKicked or not itemPart or not itemPart:IsA("BasePart") then return false end
+	local character = player.Character
+	local rootPart = getPrimaryRoot(character)
+	if not rootPart then return false end
+	local now = os.clock()
+	if data.lastCheckPos and data.lastCheck then
+		local rawDt = math.max(now - data.lastCheck, 0.001)
+		local moveDist = (rootPart.Position - data.lastCheckPos).Magnitude
+		local maxAllowedDist = (CONFIG.MaxSprintSpeed * CONFIG.MaxHorizontalSpeedMult * rawDt) + 4.0
+		
+		if moveDist > maxAllowedDist and not isDashActive(character, now) and not isGraceActive(character, now) then
+			addStrike(data, player, ("teleport/speed anomaly during item pickup (dist: %.1f studs)"):format(moveDist))
+			rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+			return false
+		end
+	end
+	data.lastItemPickup = data.lastItemPickup or 0
+	if (now - data.lastItemPickup) < CONFIG.MinItemPickupInterval then
+		addStrike(data, player, "auto-collect script detected (too fast)")
+		return false
+	end
+	local distance = (rootPart.Position - itemPart.Position).Magnitude
+	if distance > CONFIG.MaxInteractDistance then
+		addStrike(data, player, ("remote item pickup detected (distance: %.1f studs)"):format(distance))
+		return false
+	end
+	data.lastItemPickup = now
+	data.lastCheckPos = rootPart.Position
+	data.lastCheck = now
+	return true
+end
+
+-- ==================== STATE MANAGEMENT & PERSISTENCE ====================
+
+-- Resets tracking variables upon character spawn or respawn
+local function setupCharacter(player, character)
+	local data = playerData[player]
+	if not data then return end
+	data.lastCheckPos = nil
+	data.lastGroundedPos = nil
+	data.lastY = nil
+	data.lastYDelta = 0
+	data.airJumps = 0
+	data.airborneTime = 0
+	data.upwardFlyTicks = 0
+	data.groundedStreak = 0
+	data.tiltTime = 0
+	data.lastFloorInstance = nil
+	data.lastFloorPos = nil
+	data.respawnGraceUntil = os.clock() + CONFIG.RespawnGraceSeconds
+	
+	data.peakY = nil
+	data.maxFallSpeed = 0
+	data.lastYVel = 0
+	data.wasAirborne = false
+	if CONFIG.LockNetworkOwnership then
+		local rootPart = getPrimaryRoot(character) or character:WaitForChild("HumanoidRootPart", 5)
+		if rootPart then safeSetNetworkOwner(rootPart, player) end
+	end
+	updateCharacterCache()
+end
+
+-- Initializes session tracking data and loads saved strikes from DataStore upon player joining
+local function initPlayer(player)
+	local data = {
+		lastY = nil,
+		lastYDelta = 0,
+		airJumps = 0,
+		lastCheck = os.clock(),
+		lastCheckPos = nil,
+		lastGroundedPos = nil,
+		airborneTime = 0,
+		upwardFlyTicks = 0,
+		groundedStreak = 0,
+		tiltTime = 0,
+		lastFloorInstance = nil,
+		lastFloorPos = nil,
+		strikes = 0,
+		lastStrikeDecay = os.clock(),
+		respawnGraceUntil = 0,
+		cooldowns = {},
+		lastItemPickup = 0,
+		isKicked = false,
+		isSaving = false,
+		isSaved = false,
+		
+		peakY = nil,
+		maxFallSpeed = 0,
+		lastYVel = 0,
+		wasAirborne = false,
+	}
+	
+	playerData[player] = data
+	if strikeStore then
+		task.spawn(function()
+			local ok, value = pcall(function() return strikeStore:GetAsync("strikes_" .. player.UserId) end)
+			if ok and type(value) == "number" and playerData[player] == data then
+				data.strikes += value
+				if data.strikes >= CONFIG.StrikesToKick and not data.isKicked then
+					data.isKicked = true
+					saveStrikesSafely(data, player.UserId, data.strikes)
+					pcall(function() player:Kick("Kicked for suspected exploit activity.") end)
+					playerData[player] = nil
+				end
+			end
+		end)
+	end
+	player.CharacterAdded:Connect(function(character)
+		setupCharacter(player, character)
+	end)
+	player.CharacterRemoving:Connect(function()
+		task.defer(updateCharacterCache)
+	end)
+	if player.Character then
+		setupCharacter(player, player.Character)
+	end
+end
+
+-- Multi-point raycast sampling to precisely verify whether the character is standing on solid ground
+local function sampleFloor(data, character, rootPart, hipHeight)
+	local rp = getRayParamsSafe(data, character)
+	local origin = rootPart.Position
+	local tightLen = hipHeight + CONFIG.GroundContactBuffer
+	local centerHit = workspace:Raycast(origin, Vector3.new(0, -tightLen, 0), rp)
+	if centerHit and centerHit.Normal.Y >= CONFIG.FloorNormalMinUpDot then
+		return true, true, centerHit.Instance
+	end
+	local floorLikeSamples = 0
+	local nearLen = hipHeight + CONFIG.FloorRayBuffer
+	local lastHitInst = nil
+	for _, offset in ipairs(CONFIG.FloorSampleOffsets) do
+		local sampleOrigin = origin + Vector3.new(offset.X, 0, offset.Y)
+		local hit = workspace:Raycast(sampleOrigin, Vector3.new(0, -nearLen, 0), rp)
+		if hit and hit.Normal.Y >= CONFIG.FloorNormalMinUpDot then
+			floorLikeSamples += 1
+			lastHitInst = hit.Instance
+		end
+	end
+	local isGroundedBySamples = (floorLikeSamples >= 2)
+	return isGroundedBySamples, isGroundedBySamples, lastHitInst
+end
+
+-- ==================== CORE MOVEMENT VALIDATION LOGIC ====================
+
+local function checkCharacterSnapshot(player, data)
+	if data.isKicked then return end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local rootPart = getPrimaryRoot(character)
+	if not humanoid or not rootPart or humanoid.Health <= 0 then return end
+	local now = os.clock()
+	
+	-- Skip active movement checks if anchored, downed, or carried; only update positional history safely
+	if rootPart.Anchored or isCarriedOrDowned(character) then
+		data.lastY = rootPart.Position.Y
+		data.lastCheckPos = rootPart.Position
+		data.lastGroundedPos = rootPart.Position
+		data.airborneTime = 0
+		data.airJumps = 0
+		data.upwardFlyTicks = 0
+		data.tiltTime = 0
+		data.peakY = nil
+		data.maxFallSpeed = 0
+		data.lastYVel = 0
+		data.wasAirborne = false
+		return
+	end
+	
+	local state = humanoid:GetState()
+	
+	local rawDt = math.max(now - data.lastCheck, 0.001)
+	local dt = math.clamp(rawDt, 0.01, CONFIG.MaxDtCap)
+	
+	if now < data.respawnGraceUntil then
+		data.lastY = rootPart.Position.Y
+		data.lastCheck = now
+		data.lastCheckPos = rootPart.Position
+		data.lastGroundedPos = rootPart.Position
+		return
+	end
+	local isUnderKnockback = isGraceActive(character, now)
+	local isDashing = isDashActive(character, now)
+	
+	-- Gradually decay accumulated strikes over time
+	if now - data.lastStrikeDecay > CONFIG.StrikeDecayTime and data.strikes > 0 then
+		data.strikes = math.max(0, data.strikes - 1)
+		data.lastStrikeDecay = now
+	end
+	
+	-- Automatically relax validation thresholds during server lag spikes
+	local relax = (serverAvgDt > CONFIG.ServerLagDtThreshold) and CONFIG.ServerLagRelaxMultiplier or 1.0
+	local rawHip = humanoid.HipHeight
+	local hipHeight = (rawHip > 0) and rawHip or 3.0
+	local grounded, plausibleFloor, floorInstance = sampleFloor(data, character, rootPart, hipHeight)
+	local stateExempt = isStateExemptValid(character, rootPart, state, data)
+	local platformSpeedCalculated = 0
+	local isElevator = false
+	
+	-- Compensate movement checks for moving platforms and elevators
+	if floorInstance and floorInstance:IsA("BasePart") then
+		local lowerName = string.lower(floorInstance.Name)
+		if string.find(lowerName, "elevator") or string.find(lowerName, "platform") or floorInstance:GetAttribute("IsElevator") then
+			isElevator = true
+		end
+		local physVel = floorInstance.AssemblyLinearVelocity.Magnitude
+		local cframeVel = 0
+		if data.lastFloorInstance == floorInstance and data.lastFloorPos then
+			local deltaPos = floorInstance.Position - data.lastFloorPos
+			cframeVel = deltaPos.Magnitude / rawDt
+			
+			if deltaPos.Y < 0 and data.peakY then
+				data.peakY = data.peakY + deltaPos.Y
+			end
+		end
+		platformSpeedCalculated = math.max(physVel, cframeVel)
+		data.lastFloorInstance = floorInstance
+		data.lastFloorPos = floorInstance.Position
+	else
+		data.lastFloorInstance = nil
+		data.lastFloorPos = nil
+	end
+	if isElevator then
+		character:SetAttribute(ELEVATOR_GRACE_ATTR, now + 1.2)
+	end
+	local isElevatorGrace = isElevatorGraceActive(character, now)
+	if grounded and plausibleFloor then
+		data.groundedStreak += 1
+		data.lastGroundedPos = rootPart.Position
+	else
+		data.groundedStreak = 0
+	end
+
+	-- 1. NoFall Spoofing Detection & Server-Authoritative Fall Damage Calculation
+	if not grounded and not stateExempt then
+		data.wasAirborne = true
+		local currentY = rootPart.Position.Y
+		
+		data.peakY = math.max(data.peakY or currentY, currentY)
+		local lastYPos = data.lastY or currentY
+		local currentYVel = (currentY - lastYPos) / rawDt
+		if currentYVel < data.maxFallSpeed then
+			data.maxFallSpeed = currentYVel
+		end
+		
+		-- Detect mid-air downward velocity spoofing (NoFall exploit)
+		if CONFIG.NoFallSpoofCheckEnabled and not isUnderKnockback and not isDashing and not isElevatorGrace then
+			local prevYVel = data.lastYVel or 0
+			if prevYVel < -40 and math.abs(currentYVel) < 5 then
+				local fallenDist = (data.peakY or currentY) - currentY
+				if fallenDist > 10 then
+					addStrike(data, player, ("NoFall velocity reset detected mid-air (PrevVel: %.1f, CurrentVel: %.1f, FallDist: %.1f)"):format(prevYVel, currentYVel, fallenDist))
+					rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+				end
+			end
+		end
+		data.lastYVel = currentYVel
+	elseif grounded and data.wasAirborne then
+		if data.peakY then
+			local currentY = rootPart.Position.Y
+			local totalFallDistance = data.peakY - currentY
+			
+			-- Server-authoritative fall damage application
+			if CONFIG.FallDamageEnabled and totalFallDistance > CONFIG.MinFallDistance 
+			   and not isUnderKnockback and not isDashing and not isElevatorGrace then
+				
+				local excessDistance = totalFallDistance - CONFIG.MinFallDistance
+				local calculatedDamage = excessDistance * CONFIG.FallDamageMultiplier
+				humanoid:TakeDamage(calculatedDamage)
+			end
+			
+			-- Detect spoofed landing positions upon landing (NoFall teleport spoofing)
+			if data.maxFallSpeed < CONFIG.MaxSafeFallVelocity and totalFallDistance < 5 and not isElevatorGrace then
+				addStrike(data, player, ("NoFall teleport landing detected (MaxFallSpeed: %.1f, Dist: %.1f)"):format(data.maxFallSpeed, totalFallDistance))
+			end
+		end
+		data.peakY = nil
+		data.maxFallSpeed = 0
+		data.lastYVel = 0
+		data.wasAirborne = false
+	end
+
+	-- 2. Infinite Jump & Flight (Fly) Detection
+	if CONFIG.InfiniteJumpCheckEnabled and not stateExempt and not isUnderKnockback and not isDashing then
+		if grounded then
+			data.airJumps = 0
+			data.upwardFlyTicks = 0
+		else
+			if state == Enum.HumanoidStateType.Jumping then
+				data.airJumps += 1
+				if data.airJumps > CONFIG.MaxAllowedAirJumps then
+					addStrike(data, player, ("infinite jump detected (air jumps: %d)"):format(data.airJumps))
+				end
+			end
+			local yDelta = data.lastY and (rootPart.Position.Y - data.lastY) or 0
+			
+			-- Regaining upward Y velocity in mid-air without performing a valid jump
+			if data.lastYDelta and data.lastYDelta < -3.0 and yDelta > 3.0 then
+				addStrike(data, player, "re-gained upward Y velocity mid-air")
+			end
+			
+			-- Sustained vertical upward motion without being in a Jumping state (flight exploit)
+			if yDelta > 1.2 and state ~= Enum.HumanoidStateType.Jumping then
+				data.upwardFlyTicks += 1
+				if data.upwardFlyTicks >= 3 then
+					addStrike(data, player, ("sustained upward fly detected (yDelta: %.1f)"):format(yDelta))
+					rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+					data.upwardFlyTicks = 0
+				end
+			else
+				data.upwardFlyTicks = math.max(0, data.upwardFlyTicks - 1)
+			end
+			data.lastYDelta = yDelta
+		end
+	else
+		data.lastYDelta = 0
+		data.airJumps = 0
+		data.upwardFlyTicks = 0
+	end
+
+	-- 3. Speedhack, Teleportation & Noclip Checks
+	if data.lastCheckPos then
+		local moveDelta = rootPart.Position - data.lastCheckPos
+		local dist = moveDelta.Magnitude
+		local speed3D = dist / rawDt
+		local speedXZ = Vector3.new(moveDelta.X, 0, moveDelta.Z).Magnitude / rawDt
+		local speedY = math.abs(moveDelta.Y) / rawDt
+		local isRising = (moveDelta.Y > 0)
+		local serverAttrSpeed = character:GetAttribute(SERVER_SPEED_ATTR) or 0
+		local currentHumSpeed = humanoid.WalkSpeed
+		local allowedSpeed = math.max(CONFIG.BaseWalkSpeed, CONFIG.MaxSprintSpeed, currentHumSpeed, serverAttrSpeed)
+		local maxAllowedHoriz = (allowedSpeed * CONFIG.MaxHorizontalSpeedMult + platformSpeedCalculated) * relax
+		local maxAllowed3D    = (CONFIG.Max3DSpeedBase + allowedSpeed + platformSpeedCalculated) * relax
+		local maxVert         = (CONFIG.MaxVerticalSpeed + platformSpeedCalculated) * relax
+		local maxPlausibleDist = math.max(CONFIG.MaxTeleportDistance, (allowedSpeed * 1.8 * rawDt) + platformSpeedCalculated * rawDt + 6) * relax
+		
+		if isDashing then
+			maxAllowedHoriz *= 3.0
+			maxAllowed3D *= 3.0
+			maxPlausibleDist *= 2.0
+		end
+		
+		-- Validate movement speed limits and distance boundaries
+		if not isUnderKnockback and not isElevator and not isDashing then
+			if dist > maxPlausibleDist then
+				addStrike(data, player, ("illegal teleport detected: %.1f studs"):format(dist), CONFIG.StrikesToKick)
+				rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+			elseif speedXZ > maxAllowedHoriz or speed3D > maxAllowed3D or (isRising and speedY > maxVert) then
+				addStrike(data, player, ("speed violation (3D: %.1f/s, XZ: %.1f/s)"):format(speed3D, speedXZ))
+				rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+			end
+		end
+		
+		-- Spherecast collision verification to prevent walking through solid walls (Noclip)
+		if CONFIG.NoclipCheckEnabled and dist > 0.8 and not isUnderKnockback then
+			local rp = getRayParamsSafe(data, character)
+			local bodyRadius = 0.8
+			local hitForward = workspace:Spherecast(data.lastCheckPos, bodyRadius, moveDelta, rp)
+			
+			if hitForward and hitForward.Instance and hitForward.Instance.CanCollide then
+				if hitForward.Distance > 0.01 then
+					local inst = hitForward.Instance
+					local isIgnored = inst:GetAttribute("IgnoreNoclip") or CollectionService:HasTag(inst, "IgnoreNoclip")
+					
+					if not isIgnored then
+						local penetrationDepth = dist - hitForward.Distance
+						if penetrationDepth > 1.0 then
+							addStrike(data, player, "noclip through " .. inst.Name)
+							rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- 4. Sustained Airborne / Hover Fly Check
+	if isUnderKnockback or isElevator or isDashing then
+		data.airborneTime = 0
+	elseif grounded and data.groundedStreak >= CONFIG.GroundedDebounceChecks then
+		data.airborneTime = math.max(0, data.airborneTime - rawDt * 2)
+	elseif not stateExempt and not grounded then
+		data.airborneTime += rawDt
+	end
+	if data.airborneTime > CONFIG.UngroundedTimeToStrike * relax then
+		addStrike(data, player, ("sustained airborne/fly %.1fs"):format(data.airborneTime))
+		rubberband(character, data.lastGroundedPos or data.lastCheckPos)
+		data.airborneTime = 0
+	end
+
+	-- 5. Abnormal Character Tilt / Rotation Check (Spinbot, angle exploits)
+	if CONFIG.TiltCheckEnabled and not IGNORE_TILT_STATES[state] then
+		local up = rootPart.CFrame.UpVector
+		local angle = math.deg(math.acos(math.clamp(up:Dot(Vector3.new(0, 1, 0)), -1, 1)))
+		if angle > CONFIG.MaxTiltAngle * relax then
+			data.tiltTime += rawDt
+			if data.tiltTime > CONFIG.TiltGraceTime then
+				addStrike(data, player, ("abnormal tilt %.1f deg"):format(angle))
+				data.tiltTime = 0
+			end
+		else
+			data.tiltTime = math.max(0, data.tiltTime - rawDt * 2)
+		end
+	end
+
+	data.lastY = rootPart.Position.Y
+	data.lastCheckPos = rootPart.Position
+	data.lastCheck = now
+end
+
+-- ==================== HEARTBEAT RUNNER & INITIALIZATION ====================
+
+-- Continuously monitor real server delta-time to dynamically adjust thresholds during server lag
+RunService.Heartbeat:Connect(function(dt)
+	serverAvgDt = serverAvgDt * 0.9 + dt * 0.1
+end)
+
+function AC.Start()
+	Players.PlayerAdded:Connect(initPlayer)
+	
+	-- Handle player departure and save active strikes
+	Players.PlayerRemoving:Connect(function(player)
+		local data = playerData[player]
+		if data and not isShuttingDown then
+			savePlayerStrikesSync(player, data)
+		end
+		playerData[player] = nil
+		updateCharacterCache()
+	end)
+	
+	-- Handle server shutdown or restart (guarantees saving all un-saved strikes)
+	game:BindToClose(function()
+		isShuttingDown = true
+		local pendingThreads = 0
+		
+		for player, data in pairs(playerData) do
+			if data and data.strikes > 0 and not data.isSaved then
+				pendingThreads += 1
+				task.spawn(function()
+					savePlayerStrikesSync(player, data)
+					pendingThreads -= 1
+				end)
+			end
+		end
+		
+		-- Wait until all DataStore saves complete or reach timeout limit (25 seconds)
+		local startTime = os.clock()
+		while pendingThreads > 0 and (os.clock() - startTime) < 25 do
+			task.wait(0.1)
+		end
+	end)
+	
+	for _, p in ipairs(Players:GetPlayers()) do initPlayer(p) end
+	updateCharacterCache()
+	
+	-- Main validation loop executed at CONFIG.CheckInterval intervals
+	local acc = 0
+	RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc >= CONFIG.CheckInterval then
+			acc -= CONFIG.CheckInterval
+			
+			for player, data in pairs(playerData) do
+				task.spawn(function()
+					pcall(checkCharacterSnapshot, player, data)
+				end)
+			end
+		end
+	end)
+end
+
+return AC
